@@ -142,37 +142,72 @@ static void test_q4_groups() {
 }
 
 static void test_config() {
+    // Verbatim config.json of TensorFold/NemoChonk-Nano-95B-A7B-DFlash2
+    // (sha256 2e7da728c699d63ec70df78eb96647f78b66127209450f143bbd6351e3669045),
+    // including fields the validator must tolerate: float rope_theta, the
+    // extra scalar fields, and "use_sliding_window": true.
     const std::string spec = R"({
-        "architectures":["DFlash2DraftModel"], "model_type":"qwen3", "dtype":"bfloat16",
-        "hidden_act":"silu", "attention_bias":false, "is_causal":false,
-        "use_sliding_window":true, "tie_word_embeddings":false,
-        "hidden_size":3072, "intermediate_size":12288, "num_hidden_layers":5,
-        "num_attention_heads":24, "num_key_value_heads":8, "head_dim":128,
-        "num_target_layers":40, "vocab_size":262144, "draft_vocab_size":262144,
-        "sliding_window":4096, "rope_theta":10000.0, "rms_norm_eps":1e-6,
-        "rope_parameters":{"rope_theta":10000,"rope_type":"default"}, "no_rope_layers":[4],
-        "layer_types":["sliding_attention","sliding_attention","sliding_attention",
-                       "sliding_attention","full_attention"],
-        "dflash_config":{"block_size":16,"mask_token_id":999,"conv_group_size":16,
-                         "conv_kernel_size":4,"selector_rank":256,"selector_top_k":32,
-                         "tap_mode":"block_readout","target_layer_ids":[0,10,19,29,39]}
+        "architectures": ["DFlash2DraftModel"],
+        "attention_bias": false, "attention_dropout": 0.0,
+        "bos_token_id": 1, "pad_token_id": 11, "eos_token_id": 2,
+        "dflash_config": {"block_size": 16, "conv_group_size": 16, "conv_kernel_size": 4,
+                          "mask_token_id": 999, "selector_rank": 256, "selector_top_k": 32,
+                          "tap_mode": "block_readout", "target_layer_ids": [0, 10, 19, 29, 39]},
+        "draft_vocab_size": 262144, "dtype": "bfloat16", "hidden_act": "silu",
+        "hidden_size": 3072, "initializer_range": 0.02, "intermediate_size": 12288,
+        "is_causal": false,
+        "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention",
+                        "sliding_attention", "full_attention"],
+        "max_position_embeddings": 1048576, "max_window_layers": 5,
+        "model_type": "qwen3", "no_rope_layers": [4],
+        "num_attention_heads": 24, "num_hidden_layers": 5, "num_key_value_heads": 8,
+        "num_target_layers": 40, "head_dim": 128,
+        "rms_norm_eps": 1e-06,
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+        "rope_theta": 10000.0, "sliding_window": 4096, "tie_word_embeddings": false,
+        "use_cache": true, "use_sliding_window": true, "vocab_size": 262144
     })";
     nc_validate_dflash_config(spec);
+    // The Mistral 5 Nano target gate: native MXFP4 Preview and EXL3 share the
+    // 40-block geometry; Flash (5632, 52 blocks) and near misses fail closed.
+    CHECK(nc_dflash_target_supported(3072, 40, 262144));
+    CHECK(!nc_dflash_target_supported(5632, 52, 262144));
+    CHECK(!nc_dflash_target_supported(3072, 39, 262144));
+    CHECK(!nc_dflash_target_supported(3072, 40, 131072));
     auto invalid = [&](const std::string& field, const std::string& replacement) {
         std::string bad = spec;
         bad.replace(bad.find(field), field.size(), replacement);
         CHECK(rejects([&] { nc_validate_dflash_config(bad); }));
     };
     invalid("block_readout", "hidden_state");
-    invalid("19,29", "20,30");
-    invalid("19,29", "19.5,29");
+    invalid("19, 29", "20, 30");
+    invalid("19, 29", "19.5, 29");
     invalid("full_attention", "sliding_attention");
     invalid("[4]", "[3]");
     invalid("999", "0");
-    invalid("block_size\":16", "block_size\":8");
-    invalid("selector_top_k\":32", "selector_top_k\":64");
-    invalid("is_causal\":false", "is_causal\":true");
+    invalid("block_size\": 16", "block_size\": 8");
+    invalid("selector_top_k\": 32", "selector_top_k\": 64");
+    invalid("is_causal\": false", "is_causal\": true");
     invalid("bfloat16", "float16");
+    invalid("use_sliding_window\": true", "use_sliding_window\": false");
+    invalid("\"num_target_layers\": 40", "\"num_target_layers\": 72");
+    invalid("\"rope_theta\": 10000.0", "\"rope_theta\": 100000.0");
+    invalid("\"hidden_size\": 3072", "\"hidden_size\": 5632");
+    // The abliter8-ai EXL3-8bpw repack adds only a mul1/bits-8
+    // quantization_config to the same geometry.
+    std::string exl3 = spec;
+    exl3.pop_back();
+    exl3 += R"(, "quantization_config": {"quant_method": "exl3", "version": "1.7.5",
+        "bits": 8, "bpw": 8.0, "head_bits": 6, "codebook": "mul1"}})";
+    nc_validate_dflash_config(exl3);
+    auto invalid_exl3 = [&](const std::string& field, const std::string& replacement) {
+        std::string bad = exl3;
+        bad.replace(bad.find(field), field.size(), replacement);
+        CHECK(rejects([&] { nc_validate_dflash_config(bad); }));
+    };
+    invalid_exl3("\"bits\": 8", "\"bits\": 4");
+    invalid_exl3("\"codebook\": \"mul1\"", "\"codebook\": \"other\"");
+    invalid_exl3("\"quant_method\": \"exl3\"", "\"quant_method\": \"gptq\"");
 }
 
 static void test_linear_walk() {

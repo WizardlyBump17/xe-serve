@@ -105,6 +105,9 @@ void test_config_nano_and_flash() {
       "converted": {"PackMxfp4RoutedExperts": true}
     })";
     auto nano = xe2::NemoChonkConfig::from_json_text(nano_json);
+    // Native MXFP4 Preview layout (not EXL3): the DFlash2 target geometry.
+    assert(!nano.exl3_mul1);
+    assert(nano.has_mtp && nano.mtp_depth == 3);
     assert(nano.num_blocks() == 40);
     assert(nano.num_gdp_layers == 32);
     assert(nano.num_dsa_layers == 8);

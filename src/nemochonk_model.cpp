@@ -8183,8 +8183,8 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         }
         const bool valid_tp = (tp == 1 && opt.ep_size <= 1) || (tp == 2 && opt.ep_size == 2);
         if (opt.slots != 1 || !valid_tp || d.bb != 0 || !is_last ||
-            !opt.mtp_disable || !opt.rollback || cfg.dim != 3072 ||
-            cfg.num_blocks() != 40 || cfg.vocab_size != 262144)
+            !opt.mtp_disable || !opt.rollback ||
+            !nc_dflash_target_supported(cfg.dim, cfg.num_blocks(), cfg.vocab_size))
             throw std::invalid_argument("NemoChonk DFlash2 requires one complete Nano target (1x or --tp 2), one slot and MTP off");
         d.draft_proj_check = env_flag_on("XE_NC_DFLASH_PROJ_CHECK");
         const char* raw_proj = std::getenv("XE_NC_DFLASH_FUSED_PROJ");

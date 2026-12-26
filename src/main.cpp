@@ -12469,7 +12469,7 @@ static int run_main(int argc, char** original_argv) {
         return 1;
     }
     if (model_type != "qwen3_5" && model_type != "qwen3_5_text" && !nemochonk_type && !dflash2_dir.empty()) {
-        std::fprintf(stderr, "Error: --dflash2 is supported on Qwen3.5/Qwen3.8 hybrid models and NemoChonk Nano EXL3 (got model_type=%s)\n", model_type.c_str());
+        std::fprintf(stderr, "Error: --dflash2 is supported on Qwen3.5/Qwen3.8 hybrid models and NemoChonk Nano (Mistral 5 Nano, native MXFP4 Preview or EXL3) (got model_type=%s)\n", model_type.c_str());
         return 1;
     }
     if (want_loop) {
@@ -13628,6 +13628,18 @@ static int run_main(int argc, char** original_argv) {
         const xe2::NemoChonkConfig nc_cfg = xe2::NemoChonkConfig::from_dir(model_dir);
         const bool nc_df = !dflash2_dir.empty();
         if (nc_df) {
+            // --dflash2 needs the complete 40-block Nano target on one GPU (or
+            // sharded by --tp 2). An implicit or explicit --pp auto would split
+            // the target across stages and fail the engine gate, so pin a
+            // single stage and keep only the first selected device.
+            if (tp_size == 1 && po.pp == 0) {
+                po.pp = 1;
+                if (selected.size() > 1) {
+                    std::fprintf(stderr, "[nc-dflash2] using one GPU (device %d); --pp auto disabled for the complete Nano target\n", selected.front());
+                    selected.resize(1);
+                    po.devices = selected;
+                }
+            }
             const bool valid_gpu_cfg = (tp_size == 1 && selected.size() <= 1) || (tp_size == 2 && selected.size() == 2);
             if (max_concurrent > 1 || !valid_gpu_cfg || ep_size > 1 || po.pp > 1 ||
                 !dflash2_lmhead_path.empty() || !dflash_vocab_map.empty() || (mtp_k_set && mtp_k > 0))

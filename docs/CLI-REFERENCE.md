@@ -143,7 +143,7 @@ slots. TP, EP and multi-stage PP are unsupported in this mode.
 | `--dflash [dir]`, `--dflash-k <1..15>` | off, `7` | Block drafting (`ndiff = 0`); Gemma-4 dense `1..7`, Muse Glimmer 1.5 `1..15` (`Muse-Glimmer-1.5-30B-INT4-assistant` or EXL3 `mul1` assistant, `K=11` recommended on `1×`, `K=15` on `--tp 2`), LFM3-1.7B DFlash-2 `1..15` (single-GPU C1 BF16 only, default `15`, explicit drafter dir), needs the drafter dir. Excludes `--mtp-k > 0` |
 | `--swarm-row-alloc <uniform|dp>` | `uniform` | Experimental Qwen4 batched-DFlash row allocator. `uniform` is the legacy uniform/deficit-round-robin planner; `dp` opts into the exact finite-DP allocator using per-job acceptance telemetry and `x_priority` weights. `XE_SWARM_ROW_ALLOC_DP=1` is the environment default when the flag is absent |
 | `--dflash-vocab-map <ids.i32\|auto>` | auto | Compact draft vocabulary |
-| `--dflash2 <dir>`, `--dflash2-lmhead <file>`, `--draft-k <1..15>` | off, `7` | Qwen3.5/3.8 hybrid DFlash-2 or NemoChonk Nano EXL3 with the TensorFold Nano DFlash2 sidecar. Nano requires one GPU and one slot. It reuses the target LM head, excludes external heads, vocab maps and positive MTP depth, and disables prefix reuse. K limits the verified prefix of a fixed 16-row block. |
+| `--dflash2 <dir>`, `--dflash2-lmhead <file>`, `--draft-k <1..15>` | off, `7` | Qwen3.5/3.8 hybrid DFlash-2 or NemoChonk Nano (Mistral 5 Nano: native MXFP4 `mistralai/NemoChonk-Nano-95B-A7B-Preview` or an EXL3 `mul1` conversion) with the [TensorFold Nano DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) sidecar (BF16, packed INT8/INT4, or the [abliter8-ai EXL3-8bpw](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-8bpw) repack). Nano requires one GPU (or `--tp 2`) and one slot; an implicit or explicit `--pp auto` is pinned to one stage so the complete 40-block target stays intact. It reuses the target LM head, excludes external heads, vocab maps and positive MTP depth, and disables prefix reuse. K limits the verified prefix of a fixed 16-row block. |
 | `--suffix-draft <N>` | `0` | Exact n-gram suffix drafting (Inkling `<= 13`, Qwen `<= 15`, others `<= 7`) |
 | `--dspark <0..15>` | auto (`dspark_block_size`, `5` on DeepSeek-V4.1, `0` else) | Built-in DSpark speculative drafter: DeepSeek-V4.1-Flash (`0..15`, `mtp.0..2` + Markov/Confidence head, lossless `ndiff = 0`; above `dspark_block_size` the DSpark blocks chain, see `XE_DSPARK_CHAIN`, up to the 16 exact verify rows) and Inkling-2-Mini (`1..7`) |
 | `--mtp-k <0..7>` | `0` | Native MTP depth. Excludes DFlash and `--pp > 1` |
@@ -153,7 +153,7 @@ slots. TP, EP and multi-stage PP are unsupported in this mode.
 
 **GLM-5.3-Flash sidecar and summary lines.** Official `zai-org/GLM-5.3-Flash` keeps layer 45 (the draft block); community repacks usually strip it. `python3 tools/extract_glm5_mtp_sidecar.py --repo zai-org/GLM-5.3-Flash --out <dir> [--local-dir <dir>] [--dry-run] [--layer 45]` extracts just those tensors (FP8 e4m3 `[128,128]` + BF16) into a sidecar for `--mtp-weights <dir>`; `--dry-run` lists what it would fetch and validates the schema without writing. The `[decode]` block of a CLI run adds `[solospec] rounds=.. drafted=.. accepted=.. accept_rate=..%` and, when a block is loaded, `[mtp] k=.. rounds=.. drafted=.. accepted=.. accept_rate=..%` (plus the engine's draft-block counters). Speedups depend on the workload and are not published until measured on `2x B70` with real model-card sampling.
 
-**NemoChonk Nano DFlash2.** Use a matching kernel pack built with `kernels/build_all.sh`. The Nano sidecar requires the four-tap convolution in `qwen3_dflash2`. Fused state updates use the rebuilt `nemochonk_ops_decode128`, the optional fused head projection uses `qwen4_exl3_decode128`, and the tiled INT4 layout uses `muse_glimmer_ops_decode128`. The latter falls back to the original layout when the tiled kernel is unavailable.
+**NemoChonk Nano DFlash2.** Use a matching kernel pack built with `kernels/build_all.sh`. The Nano sidecar requires the four-tap convolution in `qwen3_dflash2`. Fused state updates use the rebuilt `nemochonk_ops_decode128`, the optional fused head projection (EXL3 targets only) uses `qwen4_exl3_decode128`, and the tiled INT4 layout uses `muse_glimmer_ops_decode128`. The latter falls back to the original layout when the tiled kernel is unavailable. The draft taps are the target's five block readouts (`0, 10, 19, 29, 39`), so only the 40-block Nano geometry qualifies; Flash is rejected.
 
 The BF16 [TensorFold sidecar](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) can be used directly. To move the row-wise INT8 conversion out of server startup, run the following command with Python 3.11+ and NumPy. Supply a new destination directory. The packer checks the original and packed files against the supported checkpoint revision. Add `--fc` to quantize the shared context projection as well. The selector stays in BF16.
 
@@ -164,7 +164,21 @@ python3 tools/pack_nemochonk_dflash2.py "$DRAFT" "$DRAFT_INT4" --int4
 
 The INT4 option packs 45 projections into unsigned nibbles with an FP16 scale and a fractional offset per 256 weights (4.125 bits per weight including those parameters). The Muse W4A8 kernels unpack in registers. The context projection and selector remain BF16. The `--int4` and `--fc` options are mutually exclusive. Quantization can change draft acceptance and the sampled stream.
 
-**Single-GPU K7 example on Arc Pro B70.** Set `NANO_EXL3` to the Nano EXL3 checkpoint and `DRAFT_INT4` to the packed sidecar directory. All verified lossless fast paths (sampled chain, INT8 draft KV, tiled W4A8 + split-K, fused GDP/EXL3/top-K, paired FP8 GEMV, tight certified gather, replay with immediate-append auto-detection, and `min_conf=0.20`) are enabled by default and can be rolled back individually via `=0`.
+**EXL3-8bpw drafter.** The [abliter8-ai EXL3-8bpw repack](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-8bpw) of the TensorFold sidecar (`mul1`, `bits: 8`, `head_bits: 6`) loads directly: every 2D projection is unpacked from its `trellis`/`suh`/`svh` super-tiles at load into the canonical EXL3 layout and run through the `qwen4_exl3_decode128` dense kernels (ingest is chunked to the `M <= 16` decode range). Norms, conv bases and the selector codebooks stay BF16; the selector projection is stored in F16 and converted to BF16 on load. `XE_NC_DFLASH_BF16=1` is rejected for this checkpoint.
+
+```bash
+xe-serve serve --model "$PREVIEW" --dflash2 "$DRAFT_EXL3_8BPW" \
+  --max-seq 32768 --max-concurrent 1
+```
+
+**Native MXFP4 Preview, one GPU.** Set `PREVIEW` to `mistralai/NemoChonk-Nano-95B-A7B-Preview` and `DRAFT` to the BF16 sidecar (or a packed INT8/INT4 directory). The routed experts do not fit one card, so they stream through the 3-tier VRAM -> RAM -> NVMe path; `--tp 2` shards the target across both GPUs instead. MTP is turned off automatically and prefix reuse is disabled.
+
+```bash
+xe-serve serve --model "$PREVIEW" --dflash2 "$DRAFT" \
+  --max-seq 32768 --max-concurrent 1
+```
+
+**Single-GPU K7 example on Arc Pro B70 (EXL3 target).** Set `NANO_EXL3` to the Nano EXL3 checkpoint and `DRAFT_INT4` to the packed sidecar directory. All verified lossless fast paths (sampled chain, INT8 draft KV, tiled W4A8 + split-K, fused GDP/EXL3/top-K, paired FP8 GEMV, tight certified gather, replay with immediate-append auto-detection, and `min_conf=0.20`) are enabled by default and can be rolled back individually via `=0`. The native MXFP4 Preview example above uses the same defaults except the fused EXL3 head projection, which only applies to EXL3 targets.
 
 ```bash
 xe-serve serve --model "$NANO_EXL3" --dflash2 "$DRAFT_INT4" \

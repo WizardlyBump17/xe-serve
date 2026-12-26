@@ -4,6 +4,7 @@
 #pragma once
 
 #include "env_flag.hpp"
+#include "exl3_dense_dec_sk.hpp"
 #include "int8_vnni_upload.hpp"
 #include "nc_dflash_config.hpp"
 #include "nc_dflash_replay.hpp"
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <dlfcn.h>
 #include <memory>
 #include <set>
@@ -33,11 +35,17 @@ class NcDFlash {
     static constexpr int tap_capacity = 2048, groups = H / 16, coeffs = groups * 8;
     static constexpr int max_splits = 128, rank = 256, V = 262144;
     static constexpr float eps = 1.e-6f;
+    struct Exl3Part {
+        void *pack = nullptr, *suh = nullptr, *svh = nullptr;
+        int n = 0, col_offset = 0, bits2 = 0;
+    };
     struct Projection {
         core::XeLinear i8{};
         void *q4 = nullptr, *sc4 = nullptr, *off4 = nullptr;
         void* w = nullptr;
         int n = 0, k = 0;
+        bool x3 = false; // EXL3 mul1 parts below (dense decode kernels, M <= 16)
+        std::vector<Exl3Part> x3_parts;
     };
     struct Layer {
         Projection conv1, conv2, qkv, kv, out, up, down;
@@ -83,6 +91,11 @@ class NcDFlash {
     ze_kernel_handle_t k_bf16_gemv{}, k_bf16_gemv_m16{};
     ze_kernel_handle_t k_quant, k_i8, k_i8split, k_i8pre;
     ze_kernel_handle_t k_q4quant{}, k_q4mm{}, k_q4split{}, k_q4split8{};
+    Exl3DecSk x3_sk;
+    ze_kernel_handle_t k_x3_rot{};
+    std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_x3_dec{};
+    void *x3_a16 = nullptr, *x3_part_out = nullptr;
+    bool exl3_loaded = false;
     void* gsum = nullptr;
 
     void* alloc(size_t bytes) { return rt.alloc_device(bytes, 64); }
@@ -111,6 +124,20 @@ class NcDFlash {
         gsum = alloc(std::max(tap_capacity * H, B * I) / 256 * sizeof(float));
     }
 
+    // EXL3 mul1 drafter (abliter8-ai ...-EXL3-8bpw): dense decode kernels from
+    // qwen4_exl3_decode128 plus the shared Split-K loader. Ingest chunks of
+    // <= 16 rows, so the M <= 16 decode kernels cover every projection.
+    void init_x3(const std::string& kernels, const std::string& flags) {
+        auto m128 = rt.load_module(kernels, "qwen4_exl3_decode128", flags + " -cl-std=CL3.0 -cl-mad-enable");
+        k_x3_rot = rt.get_kernel(m128, "exl3_input_had128_bf16");
+        for (size_t i = 0; i < k_x3_dec.size(); ++i)
+            k_x3_dec[i] = rt.get_kernel(m128, "exl3_mul1_dense_dec_b" + std::to_string(kExl3AllBits2[i]));
+        x3_sk = exl3_dec_sk_load(rt, m128);
+        exl3_loaded = true;
+        x3_a16 = alloc((size_t)B * 5 * H * sizeof(uint16_t));
+        x3_part_out = alloc((size_t)B * I * sizeof(uint16_t));
+    }
+
     void load(const std::string& path, const std::string& kernels, const std::string& flags) {
         SafetensorsStore st;
         st.open_dir(path);
@@ -122,14 +149,21 @@ class NcDFlash {
             throw std::invalid_argument("NemoChonk DFlash2: unsupported packing " + format->second);
         if (offline && bf16)
             throw std::invalid_argument("NemoChonk DFlash2: XE_NC_DFLASH_BF16 requires the BF16 checkpoint");
+        // EXL3 repacks carry no xe_nc_dflash2 metadata; their linears are
+        // trellis/suh/svh/mul1 instead of .weight.
+        const bool exl3 = st.tensors().count("fc.trellis") != 0;
+        if (exl3 && bf16)
+            throw std::invalid_argument("NemoChonk DFlash2: XE_NC_DFLASH_BF16 requires the BF16 checkpoint");
         if (q4) init_q4(kernels, flags);
+        if (exl3) init_x3(kernels, flags);
         L0Runtime::DmaUnwindGuard guard(rt);
         selector = std::make_unique<NcDFlashSelector>(st);
         std::set<std::string> seen{"candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook"};
         auto tensor = [&](const std::string& name, const std::vector<int64_t>& shape,
                           std::string_view dtype = "BF16") -> const TensorView& {
             const auto& t = st.get(name);
-            size_t bytes = (dtype == "BF16" || dtype == "F16") ? 2 : (dtype == "F32" ? 4 : 1);
+            size_t bytes = (dtype == "BF16" || dtype == "F16" || dtype == "I16") ? 2
+                         : (dtype == "F32" || dtype == "I32") ? 4 : 1;
             for (const int64_t d : shape) bytes *= (size_t)d;
             if (t.dtype != dtype || t.shape != shape || !t.data || t.nbytes != bytes || !seen.insert(name).second)
                 throw std::invalid_argument("NemoChonk DFlash2: invalid tensor " + name);
@@ -236,7 +270,64 @@ class NcDFlash {
             }
             return w;
         };
+        // EXL3 mul1 linear: pack each part's trellis into the canonical
+        // super-tile layout (exl3_pack_supertile, byte-identical to the
+        // qwen4_exl3 kernels) and upload pack/suh/svh. Fused projections
+        // keep one Exl3Part per source tensor; kv_view gets the K,V parts
+        // re-based to the KV-only output width.
+        auto proj_x3 = [&](std::initializer_list<std::pair<std::string, int>> parts, int k,
+                           Projection* kv_view = nullptr) {
+            Projection w;
+            w.k = k;
+            w.x3 = true;
+            int col = 0;
+            for (const auto& [name, n] : parts) {
+                if (k % 128 || n % 16)
+                    throw std::invalid_argument("NemoChonk DFlash2: unsupported EXL3 geometry for " + name);
+                const auto& tr = st.get(name + ".trellis");
+                if (tr.dtype != "I16" || tr.shape.size() != 3 || tr.shape.at(0) != k / 16 ||
+                    tr.shape.at(1) != n / 16 || tr.shape.at(2) % 8 ||
+                    tr.nbytes != (size_t)tr.shape.at(0) * (size_t)tr.shape.at(1) * (size_t)tr.shape.at(2) * 2 ||
+                    !seen.insert(name + ".trellis").second)
+                    throw std::invalid_argument("NemoChonk DFlash2: invalid EXL3 trellis for " + name);
+                const int bits2 = (int)tr.shape.at(2) / 8;
+                if (!exl3_valid_bits2(bits2))
+                    throw std::invalid_argument("NemoChonk DFlash2: invalid EXL3 trellis for " + name);
+                if (!w.x3_parts.empty() && w.x3_parts.back().bits2 != bits2)
+                    throw std::invalid_argument("NemoChonk DFlash2: mixed EXL3 bitrates in " + name);
+                const auto& mul1 = st.get(name + ".mul1");
+                if (mul1.dtype != "I32" || !mul1.shape.empty() || mul1.nbytes != 4 || !seen.insert(name + ".mul1").second ||
+                    *reinterpret_cast<const int32_t*>(mul1.data) != (int32_t)kExl3Mul1Const)
+                    throw std::invalid_argument("NemoChonk DFlash2: invalid EXL3 mul1 for " + name);
+                Exl3Part part;
+                part.n = n;
+                part.col_offset = col;
+                part.bits2 = bits2;
+                part.suh = upload(name + ".suh", {k});
+                part.svh = upload(name + ".svh", {n});
+                std::vector<uint32_t> packed;
+                exl3_pack_supertile(reinterpret_cast<const uint16_t*>(tr.data), k, n, bits2, packed, 1);
+                part.pack = alloc(packed.size() * sizeof(uint32_t));
+                {
+                    L0Runtime::DmaUnwindGuard drain(rt);
+                    rt.h2d(part.pack, packed.data(), packed.size() * sizeof(uint32_t));
+                    rt.sync();
+                }
+                w.x3_parts.push_back(part);
+                w.n += n;
+                col += n;
+            }
+            if (kv_view) {
+                *kv_view = w;
+                kv_view->x3_parts.erase(kv_view->x3_parts.begin());
+                for (auto& part : kv_view->x3_parts) part.col_offset -= H;
+                kv_view->n = w.n - H;
+                kv_view->k = k;
+            }
+            return w;
+        };
         if (packed_fc) fc = proj({{"fc", H}}, 5 * H);
+        else if (exl3) fc = proj_x3({{"fc", H}}, 5 * H);
         else {
             fc.n = H;
             fc.k = 5 * H;
@@ -244,9 +335,39 @@ class NcDFlash {
         }
         if (offline) std::fprintf(stderr, "[nc-dflash2] loading prepacked %s (%s)\n",
                                   q4 ? "INT4" : "INT8", format->second.c_str());
+        else if (exl3) std::fprintf(stderr, "[nc-dflash2] loading EXL3 mul1 projections\n");
         hn = upload("hidden_norm.weight", {H});
         fn = upload("norm.weight", {H});
-        hidden_projection = upload("candidate_selector.hidden_projection.weight", {rank, H});
+        if (exl3) {
+            // The EXL3 repack stores the selector projection in F16; the
+            // BF16 GEMV kernels need BF16 bits, so convert on the host.
+            const auto& t = tensor("candidate_selector.hidden_projection.weight", {rank, H}, "F16");
+            std::vector<uint16_t> conv(t.nbytes / 2);
+            for (size_t i = 0; i < conv.size(); ++i) {
+                const uint16_t h = reinterpret_cast<const uint16_t*>(t.data)[i];
+                const int sign = (h & 0x8000u) << 16;
+                const int exp = (h >> 10) & 0x1fu;
+                const int mant = h & 0x3ffu;
+                float v = 0.f;
+                if (exp == 0) v = std::ldexp((float)mant / 1024.f, -14);
+                else if (exp == 31) v = (mant ? std::nan("") : std::numeric_limits<float>::infinity());
+                else v = std::ldexp(1.f + (float)mant / 1024.f, exp - 15);
+                uint32_t u = 0;
+                std::memcpy(&u, &v, sizeof(u));
+                u = (u & 0x7fffffffu) > 0x7f800000u ? (u & 0x80000000u) | 0x40000000u : u;
+                const uint32_t lsb = (u >> 16) & 1u;
+                u += 0x7fffu + lsb;
+                conv[i] = (uint16_t)(sign | (u >> 16));
+            }
+            hidden_projection = alloc(t.nbytes);
+            {
+                L0Runtime::DmaUnwindGuard drain(rt);
+                rt.h2d(hidden_projection, conv.data(), t.nbytes);
+                rt.sync();
+            }
+        } else {
+            hidden_projection = upload("candidate_selector.hidden_projection.weight", {rank, H});
+        }
         for (size_t i = 0; i < layers.size(); ++i) {
             auto& w = layers[i];
             const std::string p = "layers." + std::to_string(i) + ".";
@@ -257,22 +378,31 @@ class NcDFlash {
             w.kn = upload(a + "k_norm.weight", {D});
             w.base1 = upload(p + "attention_conv.base_kernel", {2, 4, H});
             w.base2 = upload(p + "mlp_conv.base_kernel", {2, 4, H});
-            w.conv1 = proj({{p + "attention_conv.kernel_projection", coeffs}}, H);
-            w.conv2 = proj({{p + "mlp_conv.kernel_projection", coeffs}}, H);
-            w.qkv = proj({{a + "q_proj", H}, {a + "k_proj", KV * D}, {a + "v_proj", KV * D}}, H, &w.kv);
-            // K,V rows occupy the final contiguous slice of the fused projection.
-            if (!q4) w.kv = w.qkv;
-            w.kv.n = 2 * KV * D;
-            if (bf16) {
-                w.kv.w = static_cast<uint16_t*>(w.qkv.w) + H * H;
-            } else if (!q4) {
-                w.kv.i8.q_pack = static_cast<uint8_t*>(w.qkv.i8.q_pack) + H * H;
-                w.kv.i8.d_row = static_cast<float*>(w.qkv.i8.d_row) + H;
-                w.kv.i8.N = w.kv.n;
+            w.conv1 = exl3 ? proj_x3({{p + "attention_conv.kernel_projection", coeffs}}, H)
+                           : proj({{p + "attention_conv.kernel_projection", coeffs}}, H);
+            w.conv2 = exl3 ? proj_x3({{p + "mlp_conv.kernel_projection", coeffs}}, H)
+                           : proj({{p + "mlp_conv.kernel_projection", coeffs}}, H);
+            if (exl3) {
+                w.qkv = proj_x3({{a + "q_proj", H}, {a + "k_proj", KV * D}, {a + "v_proj", KV * D}}, H, &w.kv);
+                w.out = proj_x3({{a + "o_proj", H}}, H);
+                w.up = proj_x3({{p + "mlp.gate_proj", I}, {p + "mlp.up_proj", I}}, H);
+                w.down = proj_x3({{p + "mlp.down_proj", H}}, I);
+            } else {
+                w.qkv = proj({{a + "q_proj", H}, {a + "k_proj", KV * D}, {a + "v_proj", KV * D}}, H, &w.kv);
+                // K,V rows occupy the final contiguous slice of the fused projection.
+                if (!q4) w.kv = w.qkv;
+                w.kv.n = 2 * KV * D;
+                if (bf16) {
+                    w.kv.w = static_cast<uint16_t*>(w.qkv.w) + H * H;
+                } else if (!q4) {
+                    w.kv.i8.q_pack = static_cast<uint8_t*>(w.qkv.i8.q_pack) + H * H;
+                    w.kv.i8.d_row = static_cast<float*>(w.qkv.i8.d_row) + H;
+                    w.kv.i8.N = w.kv.n;
+                }
+                w.out = proj({{a + "o_proj", H}}, H);
+                w.up = proj({{p + "mlp.gate_proj", I}, {p + "mlp.up_proj", I}}, H);
+                w.down = proj({{p + "mlp.down_proj", H}}, I);
             }
-            w.out = proj({{a + "o_proj", H}}, H);
-            w.up = proj({{p + "mlp.gate_proj", I}, {p + "mlp.up_proj", I}}, H);
-            w.down = proj({{p + "mlp.down_proj", H}}, I);
             // Last layer is global and has no rotary positions. A zero frequency
             // leaves both halves unchanged in the shared Q/K normalization kernels.
             w.window = i == 4 ? max_seq + B : 4096;
@@ -312,6 +442,33 @@ class NcDFlash {
     }
     void project(void* input, const Projection& w, void* result, int m) {
         const int n = w.n, k = w.k;
+        if (w.x3) {
+            // Dense decode kernels take M <= 16 rows; ingest chunks of up
+            // to 2048 rows into 16-row blocks. Each part rotates its own
+            // input (per-part suh) and decodes into a staged buffer when
+            // fused, then d2d_2d into its column slice of the result.
+            const bool fused = w.x3_parts.size() > 1;
+            for (int r0 = 0; r0 < m; r0 += B) {
+                const int mm = std::min(B, m - r0);
+                auto* in_rows = static_cast<const uint16_t*>(input) + (size_t)r0 * k;
+                auto* out_rows = static_cast<uint16_t*>(result) + (size_t)r0 * n;
+                for (const auto& part : w.x3_parts) {
+                    rt.launch(k_x3_rot, (uint32_t)(k / 128), (uint32_t)mm, 1, 16, 1, 1,
+                              in_rows, part.suh, x3_a16, mm, k);
+                    const int slot = exl3_bits2_index(part.bits2);
+                    if (slot < 0) throw std::runtime_error("NemoChonk DFlash2: unsupported EXL3 bitrate");
+                    void* dst = fused ? x3_part_out
+                                      : static_cast<uint16_t*>(out_rows) + part.col_offset;
+                    exl3_dense_dec_launch(rt, x3_sk, k_x3_dec[(size_t)slot], part.bits2,
+                                          x3_a16, part.pack, part.svh, dst, mm, part.n, k, 1);
+                    if (fused) {
+                        rt.d2d_2d(out_rows, (size_t)n * 2, (size_t)part.col_offset * 2,
+                                  x3_part_out, (size_t)part.n * 2, (size_t)part.n * 2, (uint32_t)mm);
+                    }
+                }
+            }
+            return;
+        }
         if (w.q4) {
             // Same on-register unpack as Muse. Only activations are staged.
             rt.launch(k_q4quant, m, 1, 1, 256, 1, 1, input, x8, sx, gsum, m, k);
@@ -426,7 +583,7 @@ public:
         anchor_host = static_cast<int*>(rt.alloc_host(64, 64));
         std::fprintf(stderr, "[nc-dflash2] 5 layers, block=16, selector=32, %s projections, t16=%d, split_mode=%d, "
                      "sk4=%d, sk8=%d, kv=%s, fc_gemv=%d, max_splits=%d, %.2f GiB incl. KV and scratch\n",
-                     bf16 ? "BF16" : gsum ? "W4A8" : "INT8", (int)q4_t16, gsum ? split_mode : 0,
+                     bf16 ? "BF16" : exl3_loaded ? "EXL3" : gsum ? "W4A8" : "INT8", (int)q4_t16, gsum ? split_mode : 0,
                      k_q4split != nullptr, k_q4split8 != nullptr, kv_i8 ? "INT8" : "BF16",
                      k_bf16_gemv && k_bf16_gemv_m16, split_cap,
                      (rt.alloc_device_bytes_.load() - start) / 1073741824.0);

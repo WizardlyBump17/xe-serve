@@ -33,6 +33,15 @@ inline void nc_dflash_q4_params(std::span<uint16_t> dst, size_t groups, size_t o
     }
 }
 
+// The TensorFold Nano sidecar taps five block readouts (0, 10, 19, 29, 39)
+// of a 40-block, dim-3072, 262144-vocab target. That is the Mistral 5 Nano
+// (NemoChonk-Nano-95B-A7B) in either its native MXFP4 Preview layout or an
+// EXL3 mul1 conversion; the Flash 422B geometry (dim 5632, 52 blocks) and
+// every other target are rejected by the same gate.
+inline bool nc_dflash_target_supported(int dim, int num_blocks, int vocab_size) {
+    return dim == 3072 && num_blocks == 40 && vocab_size == 262144;
+}
+
 // The Nano sidecar has a specific readout convention and a non-causal
 // 16-row noise block. K limits the verified prefix, never the block size.
 inline void nc_validate_dflash_config(const std::string& text) {
@@ -51,7 +60,15 @@ inline void nc_validate_dflash_config(const std::string& text) {
     };
     require(array(root, "architectures", 1)[0].as_str() == "DFlash2DraftModel", "architecture");
     require(root.at("model_type").as_str() == "qwen3" && root.at("hidden_act").as_str() == "silu", "model type");
-    require(root.at("dtype").as_str() == "bfloat16" && !root.has("quantization_config"), "checkpoint format");
+    require(root.at("dtype").as_str() == "bfloat16", "checkpoint format");
+    if (root.has("quantization_config")) {
+        // The abliter8-ai EXL3-8bpw repack keeps the BF16 geometry above and
+        // quantizes only the 2D projections to EXL3 mul1 at 8 bpw.
+        const auto& qc = root.at("quantization_config");
+        const auto& bits = qc.at("bits");
+        require(qc.at("quant_method").as_str() == "exl3" && qc.at("codebook").as_str() == "mul1" &&
+                bits.is_integral_number() && bits.as_int(-1) == 8, "quantization_config");
+    }
     require(!root.at("attention_bias").as_bool(true) && !root.at("is_causal").as_bool(true) &&
             root.at("use_sliding_window").as_bool(false) && !root.at("tie_word_embeddings").as_bool(true), "attention or embedding");
     number(root, "hidden_size", 3072);
